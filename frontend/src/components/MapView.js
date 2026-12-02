@@ -1,8 +1,7 @@
-import React from "react";
-import { MapContainer, TileLayer, Marker, Popup, useMapEvents } from "react-leaflet";
+import React, { useEffect } from "react";
+import { MapContainer, TileLayer, Marker, Popup, useMapEvents, useMap } from "react-leaflet";
 import L from "leaflet";
 
-// Fix default marker icon
 delete L.Icon.Default.prototype._getIconUrl;
 L.Icon.Default.mergeOptions({
   iconRetinaUrl: require("leaflet/dist/images/marker-icon-2x.png"),
@@ -19,36 +18,33 @@ function LocationPicker({ onLocationSelect }) {
   return null;
 }
 
-function MapView({ reports = [], onLocationSelect = null, selectedLat = null, selectedLng = null }) {
-  const defaultCenter = [17.9784, 79.5941]; // Kazipet, Warangal
+function Recenter({ point }) {
+  const map = useMap();
+  useEffect(() => {
+    if (point) map.setView([point.lat, point.lng], 17);
+  }, [point, map]);
+  return null;
+}
+
+function MapView({ reports = [], onLocationSelect = null, selectedLat = null, selectedLng = null, focusPoint = null }) {
+  const defaultCenter = [17.9784, 79.5941];
 
   return (
     <div className="map-container">
-      <MapContainer
-        center={defaultCenter}
-        zoom={13}
-        style={{ height: "100%", width: "100%" }}
-      >
+      <MapContainer center={defaultCenter} zoom={13} style={{ height: "100%", width: "100%" }}>
         <TileLayer
-          attribution='&copy; OpenStreetMap contributors'
+          attribution="&copy; OpenStreetMap contributors"
           url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
         />
-
-        {onLocationSelect && (
-          <LocationPicker onLocationSelect={onLocationSelect} />
-        )}
-
+        {onLocationSelect && <LocationPicker onLocationSelect={onLocationSelect} />}
+        <Recenter point={focusPoint} />
         {selectedLat && selectedLng && (
           <Marker position={[selectedLat, selectedLng]}>
             <Popup>📍 Selected Location</Popup>
           </Marker>
         )}
-
         {reports.map((report) => (
-          <Marker
-            key={report.id}
-            position={[report.latitude, report.longitude]}
-          >
+          <Marker key={report.id} position={[report.latitude, report.longitude]}>
             <Popup>
               <div>
                 <strong>{report.title}</strong><br />

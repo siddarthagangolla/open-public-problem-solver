@@ -1,89 +1,148 @@
 import React, { useState, useRef } from "react";
 import { useNavigate } from "react-router-dom";
 import { toast } from "react-toastify";
+import exifr from "exifr";
 import { createReport, analyzePhoto } from "../api";
 import MapView from "../components/MapView";
 
-const CATEGORIES = ["Pothole","Waterlogging","Broken Road","Streetlight","Garbage","Drain Overflow","Other"];
+const CATEGORIES = ["Pothole", "Waterlogging", "Broken Road", "Streetlight", "Garbage", "Drain Overflow", "Other"];
 
 function ReportForm() {
   const navigate = useNavigate();
   const [loading, setLoading] = useState(false);
   const [analyzing, setAnalyzing] = useState(false);
+  const [locating, setLocating] = useState(false);
   const [photo, setPhoto] = useState(null);
   const [photoPreview, setPhotoPreview] = useState(null);
-  const [aiAnalysis, setAiAnalysis] = useState(null);
-  const [captureMode, setCaptureMode] = useState(false);
+  const [ai, setAi] = useState(null);
+  const [locSource, setLocSource] = useState("");
+  const [focusPoint, setFocusPoint] = useState(null);
+  const [cameraOn, setCameraOn] = useState(false);
   const videoRef = useRef(null);
   const streamRef = useRef(null);
+  const captureInputRef = useRef(null);
+
   const [form, setForm] = useState({
     title: "", description: "", category: "Pothole",
     latitude: 17.9784, longitude: 79.5941,
     address: "", is_anonymous: false,
-    reporter_name: "", reporter_email: ""
+    reporter_name: "", reporter_email: "",
   });
 
-  const handleChange = e => {
+  const handleChange = (e) => {
     const { name, value, type, checked } = e.target;
-    setForm(prev => ({ ...prev, [name]: type === "checkbox" ? checked : value }));
+    setForm((prev) => ({ ...prev, [name]: type === "checkbox" ? checked : value }));
   };
 
   const handleLocationSelect = (lat, lng) => {
-    setForm(prev => ({ ...prev, latitude: lat, longitude: lng }));
-    toast.info(`📍 Location pinned: ${lat.toFixed(4)}, ${lng.toFixed(4)}`);
+    setForm((prev) => ({ ...prev, latitude: lat, longitude: lng }));
+    setLocSource("Pinned manually");
   };
 
-  // Handle photo upload and AI analysis
-  const handlePhotoChange = async (file) => {
-    if (!file) return;
-    setPhoto(file);
-    setPhotoPreview(URL.createObjectURL(file));
-    await analyzeWithAI(file);
+  // ---------- Location detection ----------
+  const reverseGeocode = async (lat, lng) => {
+    try {
+      const res = await fetch(
+        `https://nominatim.openstreetmap.org/reverse?format=json&lat=${lat}&lon=${lng}&zoom=18`
+      );
+      const data = await res.json();
+      return data.display_name || "";
+    } catch {
+      return "";
+    }
   };
 
+  const detectLocation = async (file) => {
+    setLocating(true);
+    let coords = null;
+    try {
+      const gps = await exifr.gps(file);
+      if (gps && gps.latitude && gps.longitude) {
+        coords = { lat: gps.latitude, lng: gps.longitude, src: "GPS saved in the photo" };
+      }
+    } catch (e) { /* no EXIF GPS */ }
+
+    if (!coords && navigator.geolocation) {
+      coords = await new Promise((resolve) => {
+        navigator.geolocation.getCurrentPosition(
+          (p) => resolve({ lat: p.coords.latitude, lng: p.coords.longitude, src: "Your device GPS" }),
+          () => resolve(null),
+          { enableHighAccuracy: true, timeout: 10000 }
+        );
+      });
+    }
+
+    if (coords) {
+      const address = await reverseGeocode(coords.lat, coords.lng);
+      setForm((prev) => ({
+        ...prev,
+        latitude: coords.lat,
+        longitude: coords.lng,
+        address: address || prev.address,
+      }));
+      setFocusPoint({ lat: coords.lat, lng: coords.lng });
+      setLocSource(coords.src);
+      toast.success("📍 Location detected from " + coords.src.toLowerCase());
+    } else {
+      toast.info("Could not detect location. Please pin it on the map.");
+    }
+    setLocating(false);
+  };
+
+  // ---------- AI analysis ----------
   const analyzeWithAI = async (file) => {
     setAnalyzing(true);
-    toast.info("🤖 AI is analyzing your photo...");
+    setAi(null);
     try {
-      const formData = new FormData();
-      formData.append("photo", file);
-      const res = await analyzePhoto(formData);
-      const analysis = res.data.analysis;
-      setAiAnalysis(analysis);
-
-      // Auto-fill form with AI results
-      if (analysis.category) {
-        setForm(prev => ({
+      const fd = new FormData();
+      fd.append("photo", file);
+      const res = await analyzePhoto(fd);
+      const a = res.data.analysis;
+      if (a.ok) {
+        setAi(a);
+        setForm((prev) => ({
           ...prev,
-          category:    analysis.category || prev.category,
-          title:       analysis.title || prev.title,
-          description: analysis.description || prev.description,
+          category: a.category || prev.category,
+          title: a.title || prev.title,
+          description: a.description || prev.description,
+          address: prev.address || a.location_hint || "",
         }));
-        toast.success(`✅ AI detected: ${analysis.category} (${analysis.confidence}% confidence)`);
+        toast.success(`🤖 Detected ${a.category} (${a.confidence}% sure)`);
       } else {
-        toast.info("AI could not detect the problem type. Please fill manually.");
+        setAi({ ok: false, error: a.error });
+        toast.error("AI failed: " + (a.error || "unknown error"));
       }
     } catch (err) {
-      toast.error("AI analysis failed. Please fill the form manually.");
+      setAi({ ok: false, error: "Could not reach the server. Wait a minute and try again." });
+      toast.error("Could not reach the server. It may be waking up, try again.");
     } finally {
       setAnalyzing(false);
     }
   };
 
-  // Camera capture
+  const handlePhoto = async (file) => {
+    if (!file) return;
+    setPhoto(file);
+    setPhotoPreview(URL.createObjectURL(file));
+    await Promise.all([analyzeWithAI(file), detectLocation(file)]);
+  };
+
+  // ---------- Camera ----------
   const startCamera = async () => {
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: "environment" }
-      });
+      const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } });
       streamRef.current = stream;
-      setCaptureMode(true);
-      setTimeout(() => {
-        if (videoRef.current) videoRef.current.srcObject = stream;
-      }, 100);
+      setCameraOn(true);
+      setTimeout(() => { if (videoRef.current) videoRef.current.srcObject = stream; }, 100);
     } catch (err) {
-      toast.error("Camera not available. Please upload a photo instead.");
+      toast.info("Live camera is blocked. Opening the phone camera / file picker instead.");
+      if (captureInputRef.current) captureInputRef.current.click();
     }
+  };
+
+  const stopCamera = () => {
+    if (streamRef.current) streamRef.current.getTracks().forEach((t) => t.stop());
+    setCameraOn(false);
   };
 
   const capturePhoto = () => {
@@ -95,38 +154,33 @@ function ReportForm() {
     canvas.toBlob(async (blob) => {
       const file = new File([blob], "capture.jpg", { type: "image/jpeg" });
       stopCamera();
-      await handlePhotoChange(file);
+      await handlePhoto(file);
     }, "image/jpeg", 0.9);
   };
 
-  const stopCamera = () => {
-    if (streamRef.current) {
-      streamRef.current.getTracks().forEach(t => t.stop());
-    }
-    setCaptureMode(false);
+  const clearPhoto = () => {
+    setPhoto(null); setPhotoPreview(null); setAi(null); setLocSource("");
   };
 
-  const handleSubmit = async e => {
+  // ---------- Submit ----------
+  const handleSubmit = async (e) => {
     e.preventDefault();
-    if (!form.title || !form.description) {
-      toast.error("Please fill in all required fields!");
-      return;
-    }
-    if (!photo) {
-      toast.error("Please upload or capture a photo of the problem!");
-      return;
-    }
+    if (!photo) { toast.error("Please take or upload a photo of the problem!"); return; }
+    if (!form.title || !form.description) { toast.error("Please fill in the title and description!"); return; }
     setLoading(true);
     try {
-      const formData = new FormData();
-      Object.keys(form).forEach(key => formData.append(key, form[key]));
-      formData.append("photo", photo);
-      if (aiAnalysis) {
-        formData.append("ai_detected_category", aiAnalysis.category || "");
-        formData.append("ai_confidence", aiAnalysis.confidence || 0);
-        formData.append("ai_description", aiAnalysis.description || "");
+      const fd = new FormData();
+      Object.keys(form).forEach((k) => fd.append(k, form[k]));
+      fd.append("photo", photo);
+      if (ai && ai.ok) {
+        fd.append("ai_detected_category", ai.category || "");
+        fd.append("ai_confidence", ai.confidence || 0);
+        fd.append(
+          "ai_description",
+          `${ai.description || ""} | AI authenticity: ${ai.authenticity || 0}% (${ai.is_genuine ? "looks real" : "looks doubtful"})`
+        );
       }
-      const res = await createReport(formData);
+      const res = await createReport(fd);
       toast.success(`✅ Report submitted! Ticket: ${res.data.ticket_id}`);
       setTimeout(() => navigate("/track"), 2000);
     } catch (err) {
@@ -136,52 +190,49 @@ function ReportForm() {
     }
   };
 
+  const sevColor = { Critical: "#dc2626", High: "#f97316", Medium: "#f59e0b", Low: "#16a34a" };
+
   return (
     <div className="form-container">
       <h2>📸 Report a Problem</h2>
       <p style={{ color: "#64748b", marginBottom: "1.5rem" }}>
-        Take a photo or upload one — our AI will automatically detect the problem!
+        Take a photo. AI will detect the problem, check if it looks real, find the location and fill the form.
+        You can edit everything before submitting.
       </p>
 
       <form onSubmit={handleSubmit}>
-
-        {/* ── PHOTO SECTION ── */}
         <div className="form-group">
-          <label>📷 Photo of Problem * (Required)</label>
+          <label>📷 Photo of the problem * (required)</label>
 
-          {/* Camera / Upload buttons */}
-          {!captureMode && !photoPreview && (
-            <div style={{ display: "flex", gap: "1rem", marginBottom: "1rem" }}>
+          <input ref={captureInputRef} type="file" accept="image/*" capture="environment"
+            style={{ display: "none" }} onChange={(e) => handlePhoto(e.target.files[0])} />
+
+          {!cameraOn && !photoPreview && (
+            <div style={{ display: "flex", gap: "1rem", marginBottom: "1rem", flexWrap: "wrap" }}>
               <button type="button" onClick={startCamera}
-                style={{
-                  flex: 1, padding: "1.2rem", border: "2px dashed #0891B2",
+                style={{ flex: 1, minWidth: "150px", padding: "1.2rem", border: "2px dashed #0891B2",
                   borderRadius: "12px", background: "#EFF8FB", cursor: "pointer",
-                  fontSize: "1rem", fontWeight: "600", color: "#0891B2"
-                }}>
-                📷 Open Camera
+                  fontSize: "1rem", fontWeight: "600", color: "#0891B2" }}>
+                📷 Take Photo
               </button>
-              <label style={{
-                flex: 1, padding: "1.2rem", border: "2px dashed #F97316",
-                borderRadius: "12px", background: "#FFF7ED", cursor: "pointer",
-                fontSize: "1rem", fontWeight: "600", color: "#F97316",
-                textAlign: "center", display: "flex", alignItems: "center",
-                justifyContent: "center"
-              }}>
+              <label style={{ flex: 1, minWidth: "150px", padding: "1.2rem", border: "2px dashed #F97316",
+                borderRadius: "12px", background: "#FFF7ED", cursor: "pointer", fontSize: "1rem",
+                fontWeight: "600", color: "#F97316", textAlign: "center",
+                display: "flex", alignItems: "center", justifyContent: "center" }}>
                 📁 Upload Photo
                 <input type="file" accept="image/*" style={{ display: "none" }}
-                  onChange={e => handlePhotoChange(e.target.files[0])} />
+                  onChange={(e) => handlePhoto(e.target.files[0])} />
               </label>
             </div>
           )}
 
-          {/* Camera view */}
-          {captureMode && (
-            <div style={{ position: "relative", borderRadius: "12px", overflow: "hidden", marginBottom: "1rem" }}>
+          {cameraOn && (
+            <div style={{ marginBottom: "1rem" }}>
               <video ref={videoRef} autoPlay playsInline
-                style={{ width: "100%", borderRadius: "12px", maxHeight: "300px", objectFit: "cover" }} />
+                style={{ width: "100%", borderRadius: "12px", maxHeight: "320px", objectFit: "cover" }} />
               <div style={{ display: "flex", gap: "1rem", marginTop: "0.5rem" }}>
                 <button type="button" onClick={capturePhoto} className="btn-primary" style={{ flex: 1 }}>
-                  📸 Capture Photo
+                  📸 Capture
                 </button>
                 <button type="button" onClick={stopCamera}
                   style={{ flex: 1, padding: "0.8rem", background: "#fee2e2", border: "none",
@@ -192,64 +243,79 @@ function ReportForm() {
             </div>
           )}
 
-          {/* Photo preview */}
           {photoPreview && (
             <div style={{ position: "relative", marginBottom: "1rem" }}>
               <img src={photoPreview} alt="Preview"
-                style={{ width: "100%", borderRadius: "12px", maxHeight: "300px",
+                style={{ width: "100%", borderRadius: "12px", maxHeight: "320px",
                   objectFit: "cover", border: "2px solid #e2e8f0" }} />
-              <button type="button"
-                onClick={() => { setPhoto(null); setPhotoPreview(null); setAiAnalysis(null); }}
+              <button type="button" onClick={clearPhoto}
                 style={{ position: "absolute", top: "8px", right: "8px", background: "#dc2626",
                   color: "white", border: "none", borderRadius: "50%", width: "30px", height: "30px",
-                  cursor: "pointer", fontWeight: "700", fontSize: "1rem" }}>
-                ✕
-              </button>
+                  cursor: "pointer", fontWeight: "700" }}>✕</button>
             </div>
           )}
 
-          {/* AI Analysis Result */}
           {analyzing && (
             <div style={{ background: "#EFF8FB", border: "2px solid #0891B2", borderRadius: "12px",
               padding: "1rem", marginBottom: "1rem", textAlign: "center" }}>
-              <div style={{ fontSize: "1.5rem", marginBottom: "0.5rem" }}>🤖</div>
-              <p style={{ color: "#0891B2", fontWeight: "600" }}>AI is analyzing your photo...</p>
-              <p style={{ color: "#64748b", fontSize: "0.85rem" }}>Detecting problem type, severity and location</p>
+              🤖 <strong style={{ color: "#0891B2" }}>AI is analysing your photo...</strong>
             </div>
           )}
 
-          {aiAnalysis && !analyzing && (
+          {locating && (
+            <div style={{ background: "#FFF7ED", border: "2px solid #F97316", borderRadius: "12px",
+              padding: "0.8rem", marginBottom: "1rem", textAlign: "center", color: "#C2410C" }}>
+              📍 Detecting location... (allow location access if asked)
+            </div>
+          )}
+
+          {ai && ai.ok && !analyzing && (
             <div style={{ background: "#f0fdf4", border: "2px solid #16a34a", borderRadius: "12px",
               padding: "1rem", marginBottom: "1rem" }}>
-              <div style={{ display: "flex", alignItems: "center", gap: "0.5rem", marginBottom: "0.5rem" }}>
-                <span style={{ fontSize: "1.2rem" }}>🤖</span>
-                <strong style={{ color: "#16a34a" }}>AI Analysis Complete!</strong>
-                <span style={{ background: "#16a34a", color: "white", padding: "0.2rem 0.6rem",
-                  borderRadius: "20px", fontSize: "0.75rem", fontWeight: "700", marginLeft: "auto" }}>
-                  {aiAnalysis.confidence}% confidence
-                </span>
-              </div>
-              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "0.5rem", fontSize: "0.9rem" }}>
-                <div><strong>Category:</strong> {aiAnalysis.category}</div>
-                <div><strong>Severity:</strong>
-                  <span style={{
-                    color: aiAnalysis.severity === "Critical" ? "#dc2626" :
-                           aiAnalysis.severity === "High" ? "#f97316" :
-                           aiAnalysis.severity === "Medium" ? "#f59e0b" : "#16a34a",
-                    fontWeight: "700", marginLeft: "0.3rem"
-                  }}>
-                    {aiAnalysis.severity}
+              <strong style={{ color: "#16a34a" }}>🤖 AI Analysis Complete</strong>
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "0.5rem",
+                marginTop: "0.6rem", fontSize: "0.9rem" }}>
+                <div><strong>Problem:</strong> {ai.category}</div>
+                <div><strong>Confidence:</strong> {ai.confidence}%</div>
+                <div><strong>Severity:</strong>{" "}
+                  <span style={{ color: sevColor[ai.severity] || "#64748b", fontWeight: 700 }}>{ai.severity}</span>
+                </div>
+                <div><strong>Real or fake:</strong>{" "}
+                  <span style={{ color: ai.is_genuine ? "#16a34a" : "#dc2626", fontWeight: 700 }}>
+                    {ai.is_genuine ? "Looks real" : "Looks doubtful"} ({ai.authenticity}%)
                   </span>
                 </div>
               </div>
-              <p style={{ color: "#64748b", fontSize: "0.85rem", marginTop: "0.5rem" }}>
-                ✅ Form auto-filled with AI results. You can edit below.
+              {!ai.is_genuine && (
+                <p style={{ color: "#dc2626", fontSize: "0.85rem", marginTop: "0.5rem" }}>
+                  ⚠️ This photo may not show a real civic problem. Please use a fresh photo taken at the spot.
+                </p>
+              )}
+              <p style={{ color: "#64748b", fontSize: "0.82rem", marginTop: "0.5rem" }}>
+                ✅ The form below was filled by AI. You can edit any field.
               </p>
+            </div>
+          )}
+
+          {ai && !ai.ok && !analyzing && (
+            <div style={{ background: "#fef2f2", border: "2px solid #dc2626", borderRadius: "12px",
+              padding: "1rem", marginBottom: "1rem" }}>
+              <strong style={{ color: "#dc2626" }}>⚠️ AI could not analyse this photo</strong>
+              <p style={{ color: "#64748b", fontSize: "0.85rem", marginTop: "0.4rem" }}>
+                {ai.error}
+              </p>
+              <button type="button" onClick={() => analyzeWithAI(photo)}
+                style={{ marginTop: "0.5rem", padding: "0.4rem 1rem", borderRadius: "8px",
+                  border: "none", background: "#0d1f3c", color: "white", fontWeight: 700, cursor: "pointer" }}>
+                🔄 Try again
+              </button>
+              <span style={{ marginLeft: "0.6rem", fontSize: "0.82rem", color: "#64748b" }}>
+                or fill the form manually
+              </span>
             </div>
           )}
         </div>
 
-        {/* ── FORM FIELDS ── */}
         <div className="form-group">
           <label>Problem Title *</label>
           <input name="title" value={form.title} onChange={handleChange}
@@ -259,29 +325,30 @@ function ReportForm() {
         <div className="form-group">
           <label>Category *</label>
           <select name="category" value={form.category} onChange={handleChange}>
-            {CATEGORIES.map(c => <option key={c} value={c}>{c}</option>)}
+            {CATEGORIES.map((c) => <option key={c} value={c}>{c}</option>)}
           </select>
         </div>
 
         <div className="form-group">
           <label>Description *</label>
           <textarea name="description" value={form.description} onChange={handleChange}
-            placeholder="Describe the problem in detail..." required />
+            placeholder="Describe the problem..." required />
         </div>
 
         <div className="form-group">
-          <label>📍 Pin Location on Map (click to select)</label>
+          <label>📍 Location (auto-detected, click the map to change)</label>
           <MapView onLocationSelect={handleLocationSelect}
-            selectedLat={form.latitude} selectedLng={form.longitude} />
+            selectedLat={form.latitude} selectedLng={form.longitude} focusPoint={focusPoint} />
           <small style={{ color: "#64748b" }}>
-            Selected: {form.latitude.toFixed(4)}, {form.longitude.toFixed(4)}
+            {form.latitude.toFixed(5)}, {form.longitude.toFixed(5)}
+            {locSource && ` — source: ${locSource}`}
           </small>
         </div>
 
         <div className="form-group">
           <label>Address / Landmark</label>
           <input name="address" value={form.address} onChange={handleChange}
-            placeholder="e.g. Near Kazipet Junction, NH-163" />
+            placeholder="Auto-filled from your location, you can edit it" />
         </div>
 
         <div className="form-group">
@@ -300,7 +367,7 @@ function ReportForm() {
                 onChange={handleChange} placeholder="Your full name" />
             </div>
             <div className="form-group">
-              <label>Your Email (to receive reward notifications)</label>
+              <label>Your Email (to track and receive rewards)</label>
               <input type="email" name="reporter_email" value={form.reporter_email}
                 onChange={handleChange} placeholder="your@email.com" />
             </div>
@@ -309,7 +376,7 @@ function ReportForm() {
 
         <button type="submit" className="btn-primary" disabled={loading || analyzing}
           style={{ width: "100%", padding: "1rem", fontSize: "1.05rem" }}>
-          {loading ? "Submitting... ⏳" : analyzing ? "AI Analyzing... 🤖" : "Submit Report 🚀"}
+          {loading ? "Submitting... ⏳" : analyzing ? "AI analysing... 🤖" : "Submit Report 🚀"}
         </button>
       </form>
     </div>
